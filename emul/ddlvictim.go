@@ -560,15 +560,10 @@ func (s *ddlSidecar) procCallerTick(ctx context.Context, pool *sql.DB, opsL *ops
 
 // dmlExec runs the normalization DML in its own committed transaction.
 func (s *ddlSidecar) dmlExec(ctx context.Context, pool *sql.DB, q string) error {
-	tx, err := pool.BeginTx(ctx, nil)
-	if err != nil {
+	return RunTx(ctx, pool, nil, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, q)
 		return err
-	}
-	if _, err := tx.ExecContext(ctx, q); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
 // ddlVictimEnabled reports whether any phase-2 churn is on.

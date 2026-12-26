@@ -37,6 +37,7 @@ var provisionScripts = []string{
 	"oltp_common_sp.sql",
 	"oltp_main_filling.sql",
 	"oltp_adjust_DDL.sql",
+	"fbloadgen_indexes.sql",
 	"oltp_data_filling.sql",
 }
 
