@@ -41,6 +41,9 @@ import (
 const (
 	ddlhTable = "DLH_MAIN"
 	ddlhWords = "alpha bravo charlie delta echo foxtrot golf hotel"
+
+	ddlhErrPause    = 200 * time.Millisecond // after an error: no busy loop when the server is down
+	ddlhStopTimeout = 15 * time.Second       // workers get this time to end after the run
 )
 
 var ddlhWordList = strings.Fields(ddlhWords)
@@ -307,7 +310,9 @@ func runDDLLoad(args []string) {
 	}
 
 	// --- 6: varchar widening driver ------------------------------------------
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		cols := []struct {
 			name string
 			cur  int
@@ -330,21 +335,18 @@ func runDDLLoad(args []string) {
 			// NOWAIT: a plain WAIT transaction would hang on the metadata
 			// locks held by the long-cursor transactions forever — the point
 			// is to retry and slip through between their holds.
-			tx, txErr := admin.BeginTx(ctx, &sql.TxOptions{Isolation: emul.NoWaitIsolation})
-			if txErr == nil {
-				_, err = tx.ExecContext(ctx, ddl)
-				if err == nil {
-					err = tx.Commit()
-				} else {
-					_ = tx.Rollback()
-				}
-			} else {
-				err = txErr
-			}
+			err := emul.RunTx(ctx, admin, &sql.TxOptions{Isolation: emul.NoWaitIsolation}, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, ddl)
+				return err
+			})
 			if err != nil {
+				if ctx.Err() != nil {
+					return // the run is over
+				}
 				low := strings.ToLower(err.Error())
 				if strings.Contains(low, "in use") || strings.Contains(low, "lock conflict") {
 					c.ddlInUse.Add(1) // the metadata race we are hunting: retry next tick
+					pause(ctx, min(*ddlEvery, ddlhErrPause))
 					continue
 				}
 				if strings.Contains(low, "deadlock") || strings.Contains(low, "update conflicts") ||
@@ -352,15 +354,17 @@ func runDDLLoad(args []string) {
 					// widening rewrites row data and legitimately bumps into
 					// concurrent updates; retried on the next pass
 					c.ddlConflict.Add(1)
+					pause(ctx, min(*ddlEvery, ddlhErrPause))
 					continue
 				}
 				c.ddlOther.Add(1)
 				fmt.Printf("ddlload: ALTER failed: %v\n  %s\n", err, oneLineCmd(ddl))
+				pause(ctx, time.Second)
 				continue
 			}
 			col.cur = next
 			c.ddlOK.Add(1)
-			time.Sleep(*ddlEvery)
+			pause(ctx, *ddlEvery)
 		}
 	}()
 
@@ -371,9 +375,10 @@ func runDDLLoad(args []string) {
 			case <-stop:
 				return
 			case <-ticker.C:
-				fmt.Printf("ddlload: %v elapsed, sel=%d upd=%d long=%d ddl ok/inUse/other=%d/%d/%d\n",
+				fmt.Printf("ddlload: %v elapsed, sel=%d upd=%d long=%d ddl ok/inUse/dataConflict/other=%d/%d/%d/%d workerErr=%d\n",
 					time.Since(start).Round(time.Second), c.selShort.Load()+c.selLong.Load(),
-					c.updRows.Load(), c.longOpened.Load(), c.ddlOK.Load(), c.ddlInUse.Load(), c.ddlOther.Load())
+					c.updRows.Load(), c.longOpened.Load(), c.ddlOK.Load(), c.ddlInUse.Load(), c.ddlConflict.Load(),
+					c.ddlOther.Load(), c.workerErr.Load())
 			}
 		}
 	}()
@@ -383,8 +388,27 @@ func runDDLLoad(args []string) {
 	case <-time.After(*duration):
 	}
 	cancel()
-	wg.Wait()
+	// A call that waits for the server can ignore the cancelled context. It
+	// must not keep the run alive after its time.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(ddlhStopTimeout):
+		fmt.Printf("ddlload: some workers still wait for the server after %v, exit without them\n", ddlhStopTimeout)
+	}
 	c.report(time.Since(start))
+}
+
+// pause waits for d or for the end of the run.
+func pause(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
 }
 
 // noWaitTxExec runs one statement in a NOWAIT transaction, retrying on
@@ -392,12 +416,11 @@ func runDDLLoad(args []string) {
 // attachment from a killed run still holds the object.
 func noWaitTxExec(ctx context.Context, db *sql.DB, q string, attempts int, pause time.Duration) error {
 	for i := 0; i < attempts; i++ {
-		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: emul.NoWaitIsolation})
-		if err != nil {
+		err := emul.RunTx(ctx, db, &sql.TxOptions{Isolation: emul.NoWaitIsolation}, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, q)
 			return err
-		}
-		if _, err := tx.ExecContext(ctx, q); err != nil {
-			_ = tx.Rollback()
+		})
+		if err != nil {
 			low := strings.ToLower(err.Error())
 			if strings.Contains(low, "lock conflict") || strings.Contains(low, "no wait") ||
 				strings.Contains(low, "in use") {
@@ -410,7 +433,7 @@ func noWaitTxExec(ctx context.Context, db *sql.DB, q string, attempts int, pause
 			}
 			return err
 		}
-		return tx.Commit()
+		return nil
 	}
 	return fmt.Errorf("still locked after %d attempts: %s", attempts, oneLineCmd(q))
 }
@@ -514,29 +537,33 @@ func shortWorker(ctx context.Context, connStr, mode string, c *ddlhCounters, sto
 			return
 		default:
 		}
+		ok := true
 		switch mode {
 		case "sel-index":
-			shortSelect(ctx, db, true, rng, c)
-			shortProcCall(ctx, db, rng, c)
+			ok = shortSelect(ctx, db, true, rng, c)
+			ok = shortProcCall(ctx, db, rng, c) && ok
 		case "sel-scan":
-			shortSelect(ctx, db, false, rng, c)
+			ok = shortSelect(ctx, db, false, rng, c)
 		case "write":
-			shortInsert(ctx, db, rng, c)
-			shortUpdate(ctx, db, rng, c)
+			ok = shortInsert(ctx, db, rng, c)
+			ok = shortUpdate(ctx, db, rng, c) && ok
 		default:
 			switch rng.Intn(3) {
 			case 0:
-				shortSelect(ctx, db, rng.Intn(2) == 0, rng, c)
+				ok = shortSelect(ctx, db, rng.Intn(2) == 0, rng, c)
 			case 1:
-				shortUpdate(ctx, db, rng, c)
+				ok = shortUpdate(ctx, db, rng, c)
 			default:
-				shortProcCall(ctx, db, rng, c)
+				ok = shortProcCall(ctx, db, rng, c)
 			}
+		}
+		if !ok {
+			pause(ctx, ddlhErrPause)
 		}
 	}
 }
 
-func shortSelect(ctx context.Context, db *sql.DB, indexed bool, rng *rand.Rand, c *ddlhCounters) {
+func shortSelect(ctx context.Context, db *sql.DB, indexed bool, rng *rand.Rand, c *ddlhCounters) bool {
 	var q string
 	var arg any
 	if indexed {
@@ -550,7 +577,7 @@ func shortSelect(ctx context.Context, db *sql.DB, indexed bool, rng *rand.Rand, 
 	rows, err := db.QueryContext(ctx, q, arg)
 	if err != nil {
 		c.workerErr.Add(1)
-		return
+		return false
 	}
 	n := 0
 	for rows.Next() {
@@ -568,12 +595,13 @@ func shortSelect(ctx context.Context, db *sql.DB, indexed bool, rng *rand.Rand, 
 	if err := rows.Err(); err != nil {
 		c.workerErr.Add(1)
 		c.noteErr(err)
-		return
+		return false
 	}
 	c.selShort.Add(int64(n))
+	return true
 }
 
-func shortInsert(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) {
+func shortInsert(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) bool {
 	_, err := db.ExecContext(ctx, `INSERT INTO `+ddlhTable+`
 		(ID, NUM, CODE, NAME, DESCR, AMT, QTY, DT, FLAG)
 		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)`,
@@ -588,12 +616,13 @@ func shortInsert(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounter
 	)
 	if err != nil {
 		c.workerErr.Add(1)
-		return
+		return false
 	}
 	c.insRows.Add(1)
+	return true
 }
 
-func shortUpdate(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) {
+func shortUpdate(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) bool {
 	res, err := db.ExecContext(ctx,
 		`UPDATE `+ddlhTable+` SET NAME = ?, DESCR = ? WHERE ID = ?`,
 		"u-"+pickWord(rng),
@@ -602,20 +631,21 @@ func shortUpdate(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounter
 	)
 	if err != nil {
 		c.workerErr.Add(1)
-		return
+		return false
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		c.updRows.Add(n)
 	}
+	return true
 }
 
-func shortProcCall(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) {
+func shortProcCall(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCounters) bool {
 	rows, err := db.QueryContext(ctx, `SELECT ID, NUM, NAME, AMT FROM SP_DLH_SEL(?, ?)`,
 		fmt.Sprintf("C%03d", rng.Intn(1000)), pickWord(rng))
 	if err != nil {
 		c.workerErr.Add(1)
 		c.noteErr(err)
-		return
+		return false
 	}
 	n := 0
 	for rows.Next() {
@@ -633,7 +663,7 @@ func shortProcCall(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCount
 		strings.Repeat(pickWord(rng)+" ", 12))
 	if err != nil {
 		c.workerErr.Add(1)
-		return
+		return false
 	}
 	for rows2.Next() {
 		var updated int
@@ -642,6 +672,7 @@ func shortProcCall(ctx context.Context, db *sql.DB, rng *rand.Rand, c *ddlhCount
 	}
 	rows2.Close()
 	c.procUpd.Add(1)
+	return true
 }
 
 // longWorker keeps point 5.2: a transaction held open with an ACTIVE cursor —

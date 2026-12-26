@@ -89,11 +89,17 @@ func (m *Monitor) Run(ctx context.Context, db *sql.DB, sink func(Sample)) error 
 
 	// FB 4.0+ has MON$MEMORY_USAGE with per-level running peaks; FB 3.0
 	// only exposes live MON$MEMORY_USED on the per-object MON$ tables.
+	// Every read runs in its own transaction that ends at once: without it the
+	// autocommit transaction of the pinned connection stays open for the whole
+	// run, keeps the oldest active transaction and stops garbage collection.
 	newStyle := false
 	var n int
-	if err := conn.QueryRowContext(ctx,
-		`select count(*) from rdb$relations where rdb$relation_name = 'MON$MEMORY_USAGE'`).Scan(&n); err == nil {
-		newStyle = n > 0
+	if tx, err := conn.BeginTx(ctx, nil); err == nil {
+		if err := tx.QueryRowContext(ctx,
+			`select count(*) from rdb$relations where rdb$relation_name = 'MON$MEMORY_USAGE'`).Scan(&n); err == nil {
+			newStyle = n > 0
+		}
+		_ = tx.Rollback()
 	}
 
 	reportErr := func(err error) {
@@ -106,8 +112,14 @@ func (m *Monitor) Run(ctx context.Context, db *sql.DB, sink func(Sample)) error 
 	sample := func() {
 		var s Sample
 		s.TS = time.Now()
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			reportErr(err)
+			return
+		}
+		defer func() { _ = tx.Rollback() }()
 		if newStyle {
-			err := conn.QueryRowContext(ctx, `
+			err := tx.QueryRowContext(ctx, `
 				select
 				  coalesce(max(case when mon$stat_group = 0 then mon$max_memory_used end), 0),
 				  coalesce(max(case when mon$stat_group = 1 then mon$max_memory_used end), 0),
@@ -120,16 +132,16 @@ func (m *Monitor) Run(ctx context.Context, db *sql.DB, sink func(Sample)) error 
 			}
 		} else {
 			var attSum, trnMax, stmtMax sql.NullInt64
-			err := conn.QueryRowContext(ctx, `
+			err := tx.QueryRowContext(ctx, `
 				select coalesce(sum(mon$memory_used),0), coalesce(max(mon$memory_used),0)
 				from mon$attachments`).Scan(&s.DBBytes, &attSum)
 			if err != nil {
 				reportErr(err)
 				return
 			}
-			_ = conn.QueryRowContext(ctx,
+			_ = tx.QueryRowContext(ctx,
 				`select coalesce(max(mon$memory_used),0) from mon$transactions`).Scan(&trnMax)
-			_ = conn.QueryRowContext(ctx,
+			_ = tx.QueryRowContext(ctx,
 				`select coalesce(max(mon$memory_used),0) from mon$statements`).Scan(&stmtMax)
 			s.AttBytes = attSum.Int64
 			s.TrnBytes = trnMax.Int64

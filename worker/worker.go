@@ -62,6 +62,7 @@ type Connector interface {
 
 // Worker represents a single worker goroutine that executes database operations
 type Worker struct {
+	draining      atomic.Bool // Stop() was called, exit after the current operation
 	id            int
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -241,9 +242,24 @@ func (w *Worker) Stop() error {
 		return nil
 	}
 	w.running = false
+	timeout := w.stopTimeout
+	if timeout <= 0 {
+		timeout = defaultStopTimeout
+	}
+	w.mu.Unlock()
+
+	// Let the current operation end first. A cancelled operation can leave its connection
+	// waiting for an answer, with an open transaction and row locks, until the 60 s timeouts of the others.
+	w.draining.Store(true)
+	select {
+	case <-w.done:
+	case <-w.ctx.Done():
+	case <-time.After(2 * timeout):
+	}
+
+	w.mu.Lock()
 	w.closed = true
 	conn := w.dbConn
-	timeout := w.stopTimeout
 	w.mu.Unlock()
 
 	w.cancel()
@@ -257,10 +273,6 @@ func (w *Worker) Stop() error {
 		w.wg.Wait()
 		close(done)
 	}()
-
-	if timeout <= 0 {
-		timeout = defaultStopTimeout
-	}
 
 	select {
 	case <-done:
@@ -293,7 +305,7 @@ func (w *Worker) run() {
 		case <-w.ctx.Done():
 			return
 		default:
-			if !w.pauseGate.WaitIfPaused(w.ctx.Done()) {
+			if w.draining.Load() || !w.pauseGate.WaitIfPaused(w.ctx.Done()) {
 				return
 			}
 
@@ -325,6 +337,15 @@ func (w *Worker) run() {
 						}
 					} else {
 						w.metrics.RecordError(err)
+						// A server that is down must not turn the worker into a
+						// busy loop that floods the error log.
+						if strings.Contains(err.Error(), "failed to begin transaction") {
+							select {
+							case <-time.After(200 * time.Millisecond):
+							case <-w.ctx.Done():
+								return
+							}
+						}
 					}
 				}
 			}

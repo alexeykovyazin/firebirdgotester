@@ -325,7 +325,15 @@ func (s *ddlSidecar) execDDL(ctx context.Context, pool *sql.DB, opsL *opslog.Log
 		txn = opsL.NextTx()
 		opsL.TxStartRound(txn, "plusddl-ddl", ddl)
 	}
-	tx, err := pool.BeginTx(ctx, nil)
+	conn, err := pool.Conn(ctx)
+	if err != nil {
+		if opsL != nil {
+			opsL.DDL(txn, ddl, time.Since(start), true)
+		}
+		return false
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		if opsL != nil {
 			opsL.DDL(txn, ddl, time.Since(start), true)
@@ -344,6 +352,7 @@ func (s *ddlSidecar) execDDL(ctx context.Context, pool *sql.DB, opsL *opslog.Log
 	}
 	if rollbackProbe {
 		_ = tx.Rollback()
+		_ = conn.Close() // columnAbsent takes a connection from the same pool
 		verified := s.columnAbsent(ctx, pool, table, column)
 		if opsL != nil {
 			opsL.DDL(txn, ddl, time.Since(start), false)
@@ -352,6 +361,10 @@ func (s *ddlSidecar) execDDL(ctx context.Context, pool *sql.DB, opsL *opslog.Log
 		return false
 	}
 	if err := tx.Commit(); err != nil {
+		DropConn(conn)
+		if opsL != nil {
+			opsL.DDL(txn, ddl, time.Since(start), true)
+		}
 		return false
 	}
 	if opsL != nil {
@@ -372,16 +385,5 @@ func (s *ddlSidecar) columnAbsent(ctx context.Context, pool *sql.DB, table, colu
 // lifecycleTx runs a DDL step in its own committed transaction. Returns true
 // only when the step committed.
 func (s *ddlSidecar) lifecycleTx(ctx context.Context, pool *sql.DB, opsL *opslog.Logger, fn func(tx *sql.Tx) error) bool {
-	tx, err := pool.BeginTx(ctx, nil)
-	if err != nil {
-		return false
-	}
-	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
-		return false
-	}
-	if err := tx.Commit(); err != nil {
-		return false
-	}
-	return true
+	return RunTx(ctx, pool, nil, fn) == nil
 }
