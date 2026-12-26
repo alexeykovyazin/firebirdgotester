@@ -21,10 +21,10 @@ import (
 	"fb-loadgen/errlog"
 	"fb-loadgen/metrics"
 	"fb-loadgen/ops"
-	"fb-loadgen/summary"
 	"fb-loadgen/opslog"
 	"fb-loadgen/profile"
 	"fb-loadgen/ramp"
+	"fb-loadgen/summary"
 	"fb-loadgen/worker"
 )
 
